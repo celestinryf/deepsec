@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -113,6 +113,74 @@ export default defineConfig({
     const filesCount = fs.readdirSync(filesDir, { recursive: true }).length;
     expect(filesCount).toBeGreaterThan(0);
   });
+
+  it("process --agent harness hands a batch to harness next and saves the submitted answer", async () => {
+    const cwd = makeWorkspace();
+    fs.writeFileSync(
+      path.join(cwd, "deepsec.config.ts"),
+      `import { defineConfig } from "deepsec/config";
+export default defineConfig({
+  projects: [{ id: "fixture", root: ${JSON.stringify(FIXTURES)} }],
+});`,
+    );
+    const scan = runBundle(["scan", "--project-id", "fixture", "--root", FIXTURES], { cwd });
+    expect(
+      scan.status,
+      `stdout: ${scan.stdout}
+stderr: ${scan.stderr}`,
+    ).toBe(0);
+
+    const worker = spawn(
+      "node",
+      [BUNDLE, "process", "--project-id", "fixture", "--agent", "harness", "--limit", "1"],
+      { cwd, env: { ...process.env, DEEPSEC_HARNESS_POLL_MS: "50" } },
+    );
+    let workerOutput = "";
+    worker.stdout.on("data", (chunk) => {
+      workerOutput += chunk;
+    });
+    worker.stderr.on("data", (chunk) => {
+      workerOutput += chunk;
+    });
+    const workerExit = new Promise<number>((resolve) => {
+      worker.on("close", (code) => resolve(code ?? -1));
+    });
+
+    try {
+      const next = runBundle(
+        ["harness", "next", "--project-id", "fixture", "--wait", "45s", "--json"],
+        { cwd },
+      );
+      expect(next.status, next.stderr).toBe(0);
+      const ticket = JSON.parse(next.stdout);
+      expect(ticket.kind).toBe("investigate");
+      expect(fs.readFileSync(ticket.promptPath, "utf-8")).toContain("## Target Files");
+
+      const answer = path.join(cwd, "answer.json");
+      fs.writeFileSync(
+        answer,
+        JSON.stringify(ticket.files.map((filePath: string) => ({ filePath, findings: [] }))),
+      );
+      const submit = runBundle(
+        ["harness", "submit", ticket.id, answer, "--project-id", "fixture"],
+        { cwd },
+      );
+      expect(submit.status, submit.stderr).toBe(0);
+      expect(submit.stdout).toContain(`Accepted ${ticket.id}`);
+
+      expect(await workerExit, workerOutput).toBe(0);
+      const record = JSON.parse(
+        fs.readFileSync(
+          path.join(cwd, "data", "fixture", "files", `${ticket.files[0]}.json`),
+          "utf-8",
+        ),
+      );
+      expect(record.status).toBe("analyzed");
+      expect(record.analysisHistory.at(-1).agentType).toBe("harness");
+    } finally {
+      worker.kill();
+    }
+  }, 120_000);
 
   it("loads deepsec.config.ts from cwd via the bundle", () => {
     const cwd = makeWorkspace();

@@ -9,6 +9,12 @@ import { Command } from "commander";
 import { collectRepeatable } from "./agent-config.js";
 import { enrichCommand } from "./commands/enrich.js";
 import { exportCommand } from "./commands/export.js";
+import {
+  harnessNextCommand,
+  harnessReleaseCommand,
+  harnessStatusCommand,
+  harnessSubmitCommand,
+} from "./commands/harness.js";
 import { initCommand } from "./commands/init.js";
 import { initProjectCommand } from "./commands/init-project.js";
 import { metricsCommand } from "./commands/metrics.js";
@@ -291,7 +297,7 @@ program
   .option("--run-id <id>", "Resume a specific processing run")
   .option(
     "--agent <type>",
-    "Agent plugin type: codex, claude, or pi (default: defaultAgent in deepsec.config.ts, else codex)",
+    "Agent plugin type: codex, claude, pi, or harness (default: defaultAgent in deepsec.config.ts, else codex)",
   )
   .option(
     "--model <model>",
@@ -374,7 +380,7 @@ program
   .option("--run-id <id>", "Resume a specific revalidation run")
   .option(
     "--agent <type>",
-    "Agent plugin type: codex, claude, or pi (default: defaultAgent in deepsec.config.ts, else codex)",
+    "Agent plugin type: codex, claude, pi, or harness (default: defaultAgent in deepsec.config.ts, else codex)",
   )
   .option(
     "--model <model>",
@@ -457,6 +463,51 @@ program
     "Project identifier (default: the only project in deepsec.config.ts; required if there are multiple)",
   )
   .action(statusCommand);
+
+const harness = program
+  .command("harness")
+  .description(
+    "Hand batches from `process --agent harness` or `revalidate --agent harness` to the coding agent you are running",
+  );
+
+harness
+  .command("next")
+  .description("Claim the oldest open ticket and print where its prompt is")
+  .option(
+    "--project-id <id>",
+    "Project identifier (default: the only project in deepsec.config.ts; required if there are multiple)",
+  )
+  .option("--wait <duration>", "Wait this long for a ticket to open (e.g. 30s, 5m)", parseDuration)
+  .option("--json", "Print the ticket as JSON (null when there is none)")
+  .action(harnessNextCommand);
+
+harness
+  .command("submit <ticket> <answer-file>")
+  .description("Check an answer against its ticket and hand it back to deepsec ('-' reads stdin)")
+  .option(
+    "--project-id <id>",
+    "Project identifier (default: the only project in deepsec.config.ts; required if there are multiple)",
+  )
+  .action(harnessSubmitCommand);
+
+harness
+  .command("status")
+  .description("List open tickets")
+  .option(
+    "--project-id <id>",
+    "Project identifier (default: the only project in deepsec.config.ts; required if there are multiple)",
+  )
+  .option("--json", "Print the tickets as JSON")
+  .action(harnessStatusCommand);
+
+harness
+  .command("release <ticket>")
+  .description("Give up a claimed ticket so another agent can take it")
+  .option(
+    "--project-id <id>",
+    "Project identifier (default: the only project in deepsec.config.ts; required if there are multiple)",
+  )
+  .action(harnessReleaseCommand);
 
 program
   .command("export")

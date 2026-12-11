@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import type { FileRecord, Severity } from "@deepsec/core";
+import type { FileRecord, RefusalReport, Severity } from "@deepsec/core";
 import {
   acquireProcessLock,
   completeRun,
@@ -22,11 +22,13 @@ import {
 import { noiseScore, readTechJson } from "@deepsec/scanner";
 import { ClaudeAgentSdkPlugin } from "./agents/claude-agent-sdk.js";
 import { CodexAgentSdkPlugin } from "./agents/codex-sdk.js";
+import { HarnessAgentPlugin } from "./agents/harness.js";
 import { PiAgentPlugin } from "./agents/pi-sdk.js";
 import { AgentRegistry } from "./agents/registry.js";
 import {
   ContentFilterBrake,
   ContentFilteredError,
+  envMs,
   QuotaExhaustedError,
   type QuotaSource,
 } from "./agents/shared.js";
@@ -44,12 +46,27 @@ import {
   buildAliasMap,
   type ExpectedFinding,
   expectedFindingsForBatch,
+  normalizePath,
   reconcileVerdicts,
   resolveDuplicateRef,
 } from "./reconcile.js";
 
 export { ClaudeAgentSdkPlugin } from "./agents/claude-agent-sdk.js";
 export { CodexAgentSdkPlugin, findCodexSubscriptionHome } from "./agents/codex-sdk.js";
+export { HARNESS_AGENT_TYPE, HarnessAgentPlugin } from "./agents/harness.js";
+export {
+  claimNextTicket,
+  HarnessAnswerError,
+  type HarnessAnswerSummary,
+  type HarnessTicketState,
+  harnessDir,
+  listTickets,
+  openTicket,
+  readTicket,
+  releaseTicket,
+  submitAnswer,
+  waitForTicket,
+} from "./agents/harness-mailbox.js";
 export { PiAgentPlugin } from "./agents/pi-sdk.js";
 export { AgentRegistry } from "./agents/registry.js";
 export {
@@ -90,11 +107,22 @@ export {
 export { type RunSetupTaskParams, runSetupTask } from "./setup-agent.js";
 export { triage } from "./triage.js";
 
+function filesNotReviewed(refusal: RefusalReport | undefined, batch: FileRecord[]): Set<string> {
+  if (!refusal?.skipped) return new Set();
+  const named = new Set(
+    refusal.skipped.flatMap((s) => (s.filePath ? [normalizePath(s.filePath)] : [])),
+  );
+  const skipped = batch.filter((r) => named.has(normalizePath(r.filePath)));
+  if (skipped.length > 0) return new Set(skipped.map((r) => r.filePath));
+  return new Set(refusal.refused ? batch.map((r) => r.filePath) : []);
+}
+
 export function createDefaultAgentRegistry(): AgentRegistry {
   const registry = new AgentRegistry();
   registry.register(new ClaudeAgentSdkPlugin());
   registry.register(new CodexAgentSdkPlugin());
   registry.register(new PiAgentPlugin());
+  registry.register(new HarnessAgentPlugin());
   // Plugins can contribute additional backends via `agents: []` in their
   // DeepsecPlugin export. The shape is validated by AgentRegistry at use.
   for (const a of getRegistry().agents as AgentPlugin[]) {
@@ -113,11 +141,6 @@ export interface ProcessProgress {
 
 /** Attempts per file after a content-filter block split its batch. */
 const CONTENT_FILTER_FILE_ATTEMPTS = 2;
-
-function envMs(name: string, fallback: number): number {
-  const v = Number(globalThis.process.env[name]);
-  return Number.isFinite(v) && v >= 0 ? v : fallback;
-}
 
 export async function process(params: {
   projectId: string;
@@ -630,7 +653,7 @@ export async function process(params: {
     async function runInvestigation(
       batch: FileRecord[],
       i: number,
-    ): Promise<{ analyses: number; findings: number }> {
+    ): Promise<{ analyses: number; findings: number; unresolved: number }> {
       // When using the modular assembled prompt, INFO.md is already
       // injected by `assemblePrompt()` (between `---` separators after
       // the threat highlights). Pass `""` to the agent layer to avoid a
@@ -694,6 +717,7 @@ export async function process(params: {
       const perFileDurationApiMs =
         batchMeta.durationApiMs != null ? batchMeta.durationApiMs / splitN : undefined;
       const perFileNumTurns = batchMeta.numTurns != null ? batchMeta.numTurns / splitN : undefined;
+      const notReviewed = filesNotReviewed(batchMeta.refusal, batch);
 
       // Update file records with results + metadata.
       //
@@ -741,7 +765,7 @@ export async function process(params: {
           codexStderr: batchMeta.codexStderr,
           reinvestigateMarker: typeof reinvestigate === "number" ? reinvestigate : undefined,
         });
-        record.status = "analyzed";
+        record.status = notReviewed.has(record.filePath) ? "error" : "analyzed";
         record.lockedByRunId = undefined;
         record.lockedAt = undefined;
         try {
@@ -753,7 +777,7 @@ export async function process(params: {
         }
         writeFileRecord(record);
 
-        totalAnalyses++;
+        if (record.status === "analyzed") totalAnalyses++;
         // Count net-new only — re-runs of analyzed files that produce
         // duplicates of existing findings shouldn't inflate the run
         // total (and shouldn't fail the CLI exit gate in direct mode).
@@ -769,9 +793,11 @@ export async function process(params: {
           writeFileRecord(record);
         }
       }
+      const analyzed = batch.filter((r) => r.status === "analyzed").length;
       return {
-        analyses: results.length,
+        analyses: analyzed,
         findings: results.reduce((s, r) => s + r.findings.length, 0),
+        unresolved: batch.length - analyzed,
       };
     }
 
@@ -957,6 +983,17 @@ export async function process(params: {
       return total;
     }
 
+    function noteUnreviewed(i: number, unreviewed: number): void {
+      if (unreviewed === 0) return;
+      batchesFailed++;
+      emitProgress({
+        type: "batch_complete",
+        message: `Batch ${i + 1}/${batches.length}: ${unreviewed} file(s) not reviewed by the agent; marked error`,
+        batchIndex: i,
+        totalBatches: batches.length,
+      });
+    }
+
     function noteContentFilterBlock(i: number, what: string): void {
       const pauseMs = contentFilterBrake.noteBlock();
       emitProgress({
@@ -991,9 +1028,10 @@ export async function process(params: {
       });
 
       try {
-        let counts: { analyses: number; findings: number };
+        let counts: { analyses: number; findings: number; unresolved: number };
         try {
           counts = await runInvestigation(batch, i);
+          noteUnreviewed(i, counts.unresolved);
         } catch (err) {
           if (!(err instanceof ContentFilteredError)) throw err;
           noteContentFilterBlock(i, `${batch.length} file(s)`);
