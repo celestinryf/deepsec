@@ -233,7 +233,8 @@ export default defineConfig({
     const sampleDir = path.join(ROOT, "samples/webapp");
     // Symlink node_modules so the sample's `deepsec/config` import resolves.
     const link = path.join(sampleDir, "node_modules");
-    if (!fs.existsSync(link)) {
+    const createdLink = !fs.existsSync(link);
+    if (createdLink) {
       fs.symlinkSync(path.join(ROOT, "node_modules"), link, "dir");
     }
     try {
@@ -254,7 +255,7 @@ export default defineConfig({
       expect(stdout).toContain("webapp-debug-flag");
       expect(stdout).toContain("webapp-route-no-rate-limit");
     } finally {
-      fs.rmSync(link, { force: true });
+      if (createdLink) fs.unlinkSync(link);
       fs.rmSync(path.join(sampleDir, "data"), { recursive: true, force: true });
     }
   });

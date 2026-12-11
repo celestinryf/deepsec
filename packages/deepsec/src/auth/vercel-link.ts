@@ -1,8 +1,8 @@
-import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { readFile, unlink } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
+import spawn from "cross-spawn";
 import { atomicWriteFile } from "../atomic-file.js";
 import { loadEnvFile, parseEnvFile, updateEnvFile } from "../env-file.js";
 import { type SetupAction, SetupProtocolError } from "../setup/protocol.js";

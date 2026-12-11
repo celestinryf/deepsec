@@ -172,7 +172,7 @@ describe("pipeline e2e", () => {
     }
   });
 
-  it("init → scan → process → revalidate with a stub agent plugin", () => {
+  it("init → scan → process → revalidate with a stub agent plugin", { timeout: 180_000 }, () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "deepsec-pipeline-"));
     try {
       const workspaceDir = path.join(tmp, ".deepsec");

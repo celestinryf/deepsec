@@ -4,6 +4,8 @@ import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { parseEnvFile, updateEnvFile } from "../env-file.js";
 
+const PRIVATE_FILE_MODE = process.platform === "win32" ? 0o666 : 0o600;
+
 describe("env-file", () => {
   it("replaces selected values and preserves unrelated content", async () => {
     const dir = await mkdtemp(join(tmpdir(), "deepsec-env-"));
@@ -15,7 +17,7 @@ describe("env-file", () => {
     expect(contents).toContain('TOKEN="new value"');
     expect(contents).not.toContain("older");
     expect(parseEnvFile(contents)).toMatchObject({ TOKEN: "new value", ADDED: "line\nfeed" });
-    expect((await stat(file)).mode & 0o777).toBe(0o600);
+    expect((await stat(file)).mode & 0o777).toBe(PRIVATE_FILE_MODE);
   });
 
   it("rejects invalid variable names", async () => {
