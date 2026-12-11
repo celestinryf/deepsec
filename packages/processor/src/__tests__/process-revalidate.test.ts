@@ -1,80 +1,12 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { defineConfig, type FileRecord, setLoadedConfig } from "@deepsec/core";
+import { defineConfig, type FileRecord, type RefusalReport, setLoadedConfig } from "@deepsec/core";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { ContentFilteredError, QuotaExhaustedError } from "../agents/shared.js";
 import { process as processProject, revalidate } from "../index.js";
+import { type Fixture, pendingRecord, setupProject } from "./project-fixture.js";
 import { StubAgent } from "./stub-agent.js";
-
-interface Fixture {
-  tmp: string;
-  targetRoot: string;
-  projectId: string;
-  dataRoot: string;
-  recordPath: (relPath: string) => string;
-  readRecord: (relPath: string) => FileRecord;
-  writeRecord: (rec: FileRecord) => void;
-}
-
-function setupProject(opts: { projectId?: string; files?: string[] } = {}): Fixture {
-  const projectId = opts.projectId ?? "test-proj";
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "deepsec-proc-"));
-  const targetRoot = path.join(tmp, "target");
-  const dataRoot = path.join(tmp, "data");
-  fs.mkdirSync(targetRoot, { recursive: true });
-  fs.mkdirSync(path.join(dataRoot, projectId, "files"), { recursive: true });
-
-  for (const f of opts.files ?? []) {
-    const abs = path.join(targetRoot, f);
-    fs.mkdirSync(path.dirname(abs), { recursive: true });
-    fs.writeFileSync(abs, "// test file\n");
-  }
-
-  fs.writeFileSync(
-    path.join(dataRoot, projectId, "project.json"),
-    JSON.stringify({
-      projectId,
-      rootPath: targetRoot,
-      createdAt: new Date().toISOString(),
-    }),
-  );
-
-  process.env.DEEPSEC_DATA_ROOT = dataRoot;
-
-  const recordPath = (relPath: string) =>
-    path.join(dataRoot, projectId, "files", `${relPath}.json`);
-  const readRecord = (relPath: string): FileRecord =>
-    JSON.parse(fs.readFileSync(recordPath(relPath), "utf-8"));
-  const writeRecord = (rec: FileRecord): void => {
-    const p = recordPath(rec.filePath);
-    fs.mkdirSync(path.dirname(p), { recursive: true });
-    fs.writeFileSync(p, JSON.stringify(rec));
-  };
-
-  return { tmp, targetRoot, projectId, dataRoot, recordPath, readRecord, writeRecord };
-}
-
-function pendingRecord(projectId: string, filePath: string): FileRecord {
-  return {
-    filePath,
-    projectId,
-    candidates: [
-      {
-        vulnSlug: "auth-bypass",
-        lineNumbers: [1],
-        snippet: "// stub",
-        matchedPattern: "test pattern",
-      },
-    ],
-    lastScannedAt: new Date().toISOString(),
-    lastScannedRunId: "scan-fixture",
-    fileHash: "fixture-hash",
-    findings: [],
-    analysisHistory: [],
-    status: "pending",
-  };
-}
 
 describe("processor with stub agent", () => {
   let prevDataRoot: string | undefined;
@@ -496,6 +428,99 @@ describe("processor with stub agent", () => {
     expect(rec.findings).toHaveLength(0);
     expect(rec.analysisHistory[0].refusal?.refused).toBe(true);
     expect(rec.analysisHistory[0].refusal?.reason).toBe("stub refusal");
+    expect(rec.status).toBe("analyzed");
+  });
+
+  describe("files the agent reports it did not review", () => {
+    async function runWithRefusal(refusal: RefusalReport) {
+      const fx = setupProject({ files: ["a.ts", "b.ts"] });
+      fx.writeRecord(pendingRecord(fx.projectId, "a.ts"));
+      fx.writeRecord(pendingRecord(fx.projectId, "b.ts"));
+      const stub = new StubAgent({
+        async *investigateImpl(params) {
+          return {
+            results: params.batch.map((r) => ({
+              filePath: r.filePath,
+              findings:
+                r.filePath === "a.ts"
+                  ? [
+                      {
+                        severity: "HIGH" as const,
+                        vulnSlug: "auth-bypass",
+                        title: "partial finding",
+                        description: "seen before the agent stopped",
+                        lineNumbers: [1],
+                        recommendation: "check auth",
+                        confidence: "low" as const,
+                      },
+                    ]
+                  : [],
+            })),
+            meta: { durationMs: 1, refusal },
+          };
+        },
+      });
+      setLoadedConfig(
+        defineConfig({
+          projects: [{ id: fx.projectId, root: fx.targetRoot }],
+          plugins: [{ name: "stub", agents: [stub] }],
+        }),
+      );
+      const result = await processProject({
+        projectId: fx.projectId,
+        agentType: "stub",
+        concurrency: 1,
+      });
+      return { fx, result };
+    }
+
+    it("marks a skipped file error, keeps its findings and fails the batch", async () => {
+      const { fx, result } = await runWithRefusal({
+        refused: false,
+        skipped: [{ filePath: "./a.ts", reason: "The shell workspace was unavailable" }],
+      });
+
+      const a = fx.readRecord("a.ts");
+      expect(a.status).toBe("error");
+      expect(a.findings.map((f) => f.title)).toEqual(["partial finding"]);
+      expect(a.analysisHistory[0].refusal?.skipped?.[0].reason).toMatch(/unavailable/);
+      expect(a.lockedByRunId).toBeFalsy();
+      expect(fx.readRecord("b.ts").status).toBe("analyzed");
+      expect(result).toMatchObject({ analysisCount: 1, findingCount: 1, errorBatchCount: 1 });
+    });
+
+    it("matches skipped paths written with backslashes", async () => {
+      const { fx } = await runWithRefusal({
+        refused: true,
+        skipped: [
+          { filePath: ".\\a.ts", reason: "no shell" },
+          { filePath: "lib\\helper.ts", reason: "an import outside the batch" },
+        ],
+      });
+
+      expect(fx.readRecord("a.ts").status).toBe("error");
+      expect(fx.readRecord("b.ts").status).toBe("analyzed");
+    });
+
+    it("marks the whole batch error when the agent refused without naming a file", async () => {
+      const { fx, result } = await runWithRefusal({
+        refused: true,
+        reason: "Could not read the workspace",
+        skipped: [{ reason: "every file" }],
+      });
+
+      expect(fx.readRecord("a.ts").status).toBe("error");
+      expect(fx.readRecord("b.ts").status).toBe("error");
+      expect(result).toMatchObject({ analysisCount: 0, errorBatchCount: 1 });
+    });
+
+    it("keeps files analyzed when the report says nothing was skipped", async () => {
+      const { fx, result } = await runWithRefusal({ refused: false, skipped: [] });
+
+      expect(fx.readRecord("a.ts").status).toBe("analyzed");
+      expect(fx.readRecord("b.ts").status).toBe("analyzed");
+      expect(result).toMatchObject({ analysisCount: 2, errorBatchCount: 0 });
+    });
   });
 
   it("revalidate() attaches verdicts to existing findings", async () => {

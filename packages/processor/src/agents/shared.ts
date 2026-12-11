@@ -380,6 +380,11 @@ export function isTransientError(msg: string): boolean {
   );
 }
 
+export function envMs(name: string, fallback: number): number {
+  const v = Number(globalThis.process.env[name]);
+  return Number.isFinite(v) && v >= 0 ? v : fallback;
+}
+
 export async function backoff(attempt: number): Promise<void> {
   const ms = 2000 * 2 ** (attempt - 1) + Math.random() * 1000;
   await new Promise((r) => setTimeout(r, ms));
@@ -881,7 +886,7 @@ export interface ParsedInvestigateResults {
 
 export function parseInvestigateResults(
   resultText: string,
-  batch: FileRecord[],
+  batch: ReadonlyArray<Pick<FileRecord, "filePath">>,
 ): ParsedInvestigateResults {
   // Fail loud when neither strict JSON nor tolerant jsonrepair can produce
   // an array. A malformed response is otherwise indistinguishable from a
