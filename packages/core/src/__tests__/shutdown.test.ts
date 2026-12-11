@@ -6,7 +6,7 @@ import { pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
 
 const REPO_ROOT = path.resolve(__dirname, "../../../../");
-const TSX_CLI = path.join(REPO_ROOT, "node_modules/tsx/dist/cli.mjs");
+const TSX_LOADER = pathToFileURL(path.join(REPO_ROOT, "node_modules/tsx/dist/loader.mjs")).href;
 const REGISTER_HOOK = pathToFileURL(path.resolve(__dirname, "../run.ts")).href;
 const RELAY_SIGNALS_FROM_STDIN = `process.stdin.on("data", (d) => { const signal = String(d).trim(); process.emit(signal, signal); });`;
 
@@ -14,8 +14,10 @@ function spawnTsx(script: string, dataRoot: string) {
   return spawn(
     process.execPath,
     [
-      TSX_CLI,
-      "-e",
+      "--import",
+      TSX_LOADER,
+      "--input-type=module",
+      "--eval",
       `${RELAY_SIGNALS_FROM_STDIN}
 ${script}`,
     ],
@@ -142,7 +144,12 @@ describe("shutdown handler exit path", () => {
     expect(code).toBe(143);
   });
 
-  it("defers exit when another SIGINT listener is installed", async () => {
+  it.each([
+    { busyMs: 0, when: "idle" },
+    { busyMs: 300, when: "busy" },
+  ])("defers exit when another SIGINT listener is installed and the child is $when", async ({
+    busyMs,
+  }) => {
     // When another handler is registered (the sandbox shutdown handler
     // in the real CLI), our handler must NOT exit — that handler needs
     // async cleanup time and will exit itself. We simulate the
@@ -164,6 +171,8 @@ describe("shutdown handler exit path", () => {
         setTimeout(() => process.exit(42), 50);
       });
       process.stdout.write("READY\\n");
+      const busyUntil = Date.now() + ${busyMs};
+      while (Date.now() < busyUntil) {}
       setInterval(() => {}, 1000);
     `;
     const child = spawnTsx(script, dataRoot);
