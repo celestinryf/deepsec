@@ -2,11 +2,38 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
 
 const REPO_ROOT = path.resolve(__dirname, "../../../../");
-const TSX = path.join(REPO_ROOT, "node_modules/.bin/tsx");
-const REGISTER_HOOK = path.resolve(__dirname, "../run.ts");
+const TSX_LOADER = pathToFileURL(path.join(REPO_ROOT, "node_modules/tsx/dist/loader.mjs")).href;
+const REGISTER_HOOK = pathToFileURL(path.resolve(__dirname, "../run.ts")).href;
+const RELAY_SIGNALS_FROM_STDIN = `process.stdin.on("data", (d) => { const signal = String(d).trim(); process.emit(signal, signal); });`;
+
+function spawnTsx(script: string, dataRoot: string) {
+  return spawn(
+    process.execPath,
+    [
+      "--import",
+      TSX_LOADER,
+      "--input-type=module",
+      "--eval",
+      `${RELAY_SIGNALS_FROM_STDIN}
+${script}`,
+    ],
+    {
+      env: { ...process.env, DEEPSEC_DATA_ROOT: dataRoot },
+      stdio: ["pipe", "pipe", "pipe"],
+    },
+  );
+}
+
+function sendSignal(child: ReturnType<typeof spawn>, signal: NodeJS.Signals): void {
+  if (process.platform === "win32")
+    child.stdin!.write(`${signal}
+`);
+  else child.kill(signal);
+}
 
 /**
  * Spawn a child node that:
@@ -31,10 +58,7 @@ function spawnShutdownChild(opts: {
     // Keep the event loop alive so SIGINT actually has work to do.
     setInterval(() => {}, 1000);
   `;
-  const child = spawn(TSX, ["-e", script], {
-    env: { ...process.env, DEEPSEC_DATA_ROOT: opts.dataRoot },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
+  const child = spawnTsx(script, opts.dataRoot);
   const ready = new Promise<void>((resolve, reject) => {
     let buf = "";
     child.stdout.on("data", (chunk) => {
@@ -96,7 +120,7 @@ describe("shutdown handler exit path", () => {
 
     const { child, ready } = await spawnShutdownChild({ dataRoot, projectId, runId });
     await ready;
-    child.kill("SIGINT");
+    sendSignal(child, "SIGINT");
     const { code } = await waitForExit(child, 5000);
     expect(code).toBe(130);
 
@@ -115,12 +139,17 @@ describe("shutdown handler exit path", () => {
 
     const { child, ready } = await spawnShutdownChild({ dataRoot, projectId, runId });
     await ready;
-    child.kill("SIGTERM");
+    sendSignal(child, "SIGTERM");
     const { code } = await waitForExit(child, 5000);
     expect(code).toBe(143);
   });
 
-  it("defers exit when another SIGINT listener is installed", async () => {
+  it.each([
+    { busyMs: 0, when: "idle" },
+    { busyMs: 300, when: "busy" },
+  ])("defers exit when another SIGINT listener is installed and the child is $when", async ({
+    busyMs,
+  }) => {
     // When another handler is registered (the sandbox shutdown handler
     // in the real CLI), our handler must NOT exit — that handler needs
     // async cleanup time and will exit itself. We simulate the
@@ -142,12 +171,11 @@ describe("shutdown handler exit path", () => {
         setTimeout(() => process.exit(42), 50);
       });
       process.stdout.write("READY\\n");
+      const busyUntil = Date.now() + ${busyMs};
+      while (Date.now() < busyUntil) {}
       setInterval(() => {}, 1000);
     `;
-    const child = spawn(TSX, ["-e", script], {
-      env: { ...process.env, DEEPSEC_DATA_ROOT: dataRoot },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
+    const child = spawnTsx(script, dataRoot);
     await new Promise<void>((resolve, reject) => {
       let buf = "";
       child.stdout.on("data", (c) => {
@@ -156,7 +184,7 @@ describe("shutdown handler exit path", () => {
       });
       child.on("error", reject);
     });
-    child.kill("SIGINT");
+    sendSignal(child, "SIGINT");
     const { code } = await waitForExit(child, 5000);
     // Sentinel proves the OTHER listener exited the process, not ours.
     expect(code).toBe(42);

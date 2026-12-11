@@ -3,7 +3,12 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { acquireSetupLock } from "../setup/lock.js";
-import { buildFixPrompt, runSetupNextStep, setupNextSteps } from "../setup/next-step.js";
+import {
+  buildFixPrompt,
+  commandExitCode,
+  runSetupNextStep,
+  setupNextSteps,
+} from "../setup/next-step.js";
 import { SetupProtocolError } from "../setup/protocol.js";
 
 afterEach(() => {
@@ -87,20 +92,27 @@ describe("setup next step", () => {
     expect(output).not.toContain("pnpm deepsec export");
   });
 
-  it("holds the setup lock during the revalidation and turns a signal into an exit code", () => {
+  it("holds the setup lock during the revalidation and keeps its exit code", () => {
     const workspace = workspaceWithCli(
       [
         'import fs from "node:fs";',
         'if (!fs.existsSync(".deepsec-setup.lock")) process.exit(3);',
-        'process.kill(process.pid, "SIGTERM");',
-        "setTimeout(() => undefined, 10_000);",
+        "process.exitCode = 7;",
       ].join("\n"),
     );
 
     runSetupNextStep("revalidate", { workspaceDir: workspace, projectId: "app" });
 
-    expect(process.exitCode).toBe(143);
+    expect(process.exitCode).toBe(7);
     expect(fs.existsSync(path.join(workspace, ".deepsec-setup.lock"))).toBe(false);
+  });
+
+  it("turns the signal that stopped a command into the conventional exit code", () => {
+    expect(commandExitCode({ status: null, signal: "SIGTERM" })).toBe(143);
+    expect(commandExitCode({ status: null, signal: "SIGINT" })).toBe(130);
+    expect(commandExitCode({ status: 0, signal: null })).toBe(0);
+    expect(commandExitCode({ status: 2, signal: null })).toBe(2);
+    expect(commandExitCode({ status: null, signal: null })).toBe(1);
   });
 
   it("doesn't revalidate while another setup holds the workspace", () => {

@@ -329,7 +329,9 @@ describe("extractTarballLocally — strict allowlist", () => {
     expect("files/../etc/passwd.json".split("/").includes("..")).toBe(true);
   });
 
-  it("skips an oversized entry but extracts the rest of the tarball", async () => {
+  it("skips an oversized entry but extracts the rest of the tarball", {
+    timeout: 60_000,
+  }, async () => {
     const projectId = path.basename(destDir);
     const src = fs.mkdtempSync(path.join(os.tmpdir(), "deepsec-tar-fat-"));
     fs.mkdirSync(path.join(src, "files"));

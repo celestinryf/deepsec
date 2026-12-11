@@ -14,6 +14,11 @@ describe("setup package-manager selection", () => {
     expect(selectPackageManager(workspace, undefined, (name) => name === "npm")).toBe("npm");
   });
 
+  it("finds npm through its platform launcher on PATH", () => {
+    const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "deepsec-install-"));
+    expect(selectPackageManager(workspace, "npm")).toBe("npm");
+  });
+
   it("reports an unavailable explicitly selected package manager", () => {
     const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "deepsec-install-"));
     expect(() => selectPackageManager(workspace, "pnpm", () => false)).toThrow(

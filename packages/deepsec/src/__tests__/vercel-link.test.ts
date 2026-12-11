@@ -266,11 +266,15 @@ describe("Vercel project link", () => {
     const bin = await mkdtemp(join(tmpdir(), "deepsec-fake-npx-"));
     const cwd = await mkdtemp(join(tmpdir(), "deepsec-vercel-cwd-"));
     await writeFile(join(bin, "npx"), '#!/bin/sh\nprintf "%s\\n" "$@"\n', { mode: 0o755 });
+    await writeFile(
+      join(bin, "npx.cmd"),
+      '@echo off\r\n:next\r\nif "%~1"=="" exit /b 0\r\necho %~1\r\nshift\r\ngoto next\r\n',
+    );
     const originalPath = process.env.PATH;
     process.env.PATH = `${bin}${delimiter}${originalPath}`;
     try {
       const result = await runPinnedVercelCli(["teams", "list", "--format=json"], cwd);
-      expect(result.stdout.split("\n").slice(0, 3)).toEqual(["--prefix", cwd, "--yes"]);
+      expect(result.stdout.split(/\r?\n/).slice(0, 3)).toEqual(["--prefix", cwd, "--yes"]);
     } finally {
       process.env.PATH = originalPath;
     }
