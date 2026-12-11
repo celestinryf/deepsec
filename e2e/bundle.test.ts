@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { beforeAll, describe, expect, it } from "vitest";
+import { afterEach, beforeAll, describe, expect, it } from "vitest";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
 const BUNDLE = path.join(ROOT, "packages/deepsec/dist/cli.mjs");
@@ -40,6 +40,8 @@ describe("bundle e2e", () => {
       throw new Error(`Bundle not found at ${BUNDLE}. Run \`pnpm bundle\` first.`);
     }
   });
+
+  afterEach(() => new Promise<void>((resolve) => setImmediate(resolve)));
 
   it("--help exits 0 and prints the help banner", () => {
     const { stdout, status } = runBundle(["--help"]);
